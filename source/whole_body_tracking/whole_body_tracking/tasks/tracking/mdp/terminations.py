@@ -12,6 +12,7 @@ from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import SceneEntityCfg
 
 from whole_body_tracking.tasks.tracking.mdp.commands import MotionCommand
+from whole_body_tracking.tasks.tracking.mdp.commands import MotionCommand, MotionCommandWithObject
 from whole_body_tracking.tasks.tracking.mdp.rewards import _get_body_indexes
 
 
@@ -56,3 +57,33 @@ def bad_motion_body_pos_z_only(
     body_indexes = _get_body_indexes(command, body_names)
     error = torch.abs(command.body_pos_relative_w[:, body_indexes, -1] - command.robot_body_pos_w[:, body_indexes, -1])
     return torch.any(error > threshold, dim=-1)
+
+def object_drop_relative_to_ref(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
+    command_name: str,
+    raised_thres: float,
+    drop_margin: float,
+) -> torch.Tensor:
+    """
+    任务型 object_drop：
+    - 当参考轨迹里的箱子已经被举起来 (z_ref > raised_thres)
+    - 且实际箱子明显更低 (z_ref - z_sim > drop_margin)
+    时，认为箱子“掉了”，episode 结束。
+    """
+    cmd: MotionCommandWithObject = env.command_manager.get_term(command_name)
+    obj: RigidObject = env.scene[asset_cfg.name]
+
+    # 参考箱子高度 (已经加上 env_origins 了)
+    z_ref = cmd.object_pos_w[:, 2]
+    # 仿真箱子高度
+    z_sim = obj.data.root_pos_w[:, 2]
+
+    # 参考轨迹上，这一时刻应该是“抬着箱子”的阶段
+    carrying = z_ref > raised_thres   # 比如 > 0.4
+
+    # 实际高度比参考低了很多，认为“掉下去了”
+    dropped = (z_ref - z_sim) > drop_margin   # 比如差了 > 0.2
+
+    # 只有在应该抬着的时候掉下去了才算失败
+    return carrying & dropped

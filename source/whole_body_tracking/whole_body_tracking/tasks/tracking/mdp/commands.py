@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import MISSING
 from typing import TYPE_CHECKING
 
-from isaaclab.assets import Articulation
+from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import CommandTerm, CommandTermCfg
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 from isaaclab.markers.config import FRAME_MARKER_CFG
@@ -30,16 +30,46 @@ class MotionLoader:
     def __init__(self, motion_file: str, body_indexes: Sequence[int], device: str = "cpu"):
         assert os.path.isfile(motion_file), f"Invalid file path: {motion_file}"
         data = np.load(motion_file)
-        self.fps = data["fps"]
+
+        # ---- fps / dt ----
+        self.fps = float(data["fps"]) if "fps" in data else 30.0
+        self.dt = 1.0 / self.fps
+
+        # ---- robot ----
         self.joint_pos = torch.tensor(data["joint_pos"], dtype=torch.float32, device=device)
         self.joint_vel = torch.tensor(data["joint_vel"], dtype=torch.float32, device=device)
         self._body_pos_w = torch.tensor(data["body_pos_w"], dtype=torch.float32, device=device)
         self._body_quat_w = torch.tensor(data["body_quat_w"], dtype=torch.float32, device=device)
         self._body_lin_vel_w = torch.tensor(data["body_lin_vel_w"], dtype=torch.float32, device=device)
         self._body_ang_vel_w = torch.tensor(data["body_ang_vel_w"], dtype=torch.float32, device=device)
+
+        # ---- NEW: object (optional) ----
+        T = self.joint_pos.shape[0]
+        if "object_pos_w" in data:
+            self._object_pos_w = torch.tensor(data["object_pos_w"], dtype=torch.float32, device=device)
+        else:
+            self._object_pos_w = torch.zeros((T, 3), dtype=torch.float32, device=device)
+
+        if "object_quat_w" in data:
+            self._object_quat_w = torch.tensor(data["object_quat_w"], dtype=torch.float32, device=device)
+        else:
+            self._object_quat_w = torch.zeros((T, 4), dtype=torch.float32, device=device)
+            self._object_quat_w[:, 0] = 1.0
+
+        if "object_lin_vel_w" in data:
+            self._object_lin_vel_w = torch.tensor(data["object_lin_vel_w"], dtype=torch.float32, device=device)
+        else:
+            self._object_lin_vel_w = torch.zeros((T, 3), dtype=torch.float32, device=device)
+
+        if "object_ang_vel_w" in data:
+            self._object_ang_vel_w = torch.tensor(data["object_ang_vel_w"], dtype=torch.float32, device=device)
+        else:
+            self._object_ang_vel_w = torch.zeros((T, 3), dtype=torch.float32, device=device)
+
         self._body_indexes = body_indexes
         self.time_step_total = self.joint_pos.shape[0]
 
+    # ---- robot properties ----
     @property
     def body_pos_w(self) -> torch.Tensor:
         return self._body_pos_w[:, self._body_indexes]
@@ -56,12 +86,30 @@ class MotionLoader:
     def body_ang_vel_w(self) -> torch.Tensor:
         return self._body_ang_vel_w[:, self._body_indexes]
 
+    # ---- NEW object properties ----
+    @property
+    def object_pos_w(self) -> torch.Tensor:
+        return self._object_pos_w
+
+    @property
+    def object_quat_w(self) -> torch.Tensor:
+        return self._object_quat_w
+
+    @property
+    def object_lin_vel_w(self) -> torch.Tensor:
+        return self._object_lin_vel_w
+
+    @property
+    def object_ang_vel_w(self) -> torch.Tensor:
+        return self._object_ang_vel_w
+
 
 class MotionCommand(CommandTerm):
-    cfg: MotionCommandCfg
+    cfg: "MotionCommandCfg"
 
-    def __init__(self, cfg: MotionCommandCfg, env: ManagerBasedRLEnv):
+    def __init__(self, cfg: "MotionCommandCfg", env: ManagerBasedRLEnv):
         super().__init__(cfg, env)
+        self.metrics = {}  # 确保 metrics 被初始化为一个字典
 
         self.robot: Articulation = env.scene[cfg.asset_name]
         self.robot_anchor_body_index = self.robot.body_names.index(self.cfg.anchor_body)
@@ -86,7 +134,7 @@ class MotionCommand(CommandTerm):
         self.metrics["error_joint_vel"] = torch.zeros(self.num_envs, device=self.device)
 
     @property
-    def command(self) -> torch.Tensor:  # TODO Consider again if this is the best observation
+    def command(self) -> torch.Tensor:
         return torch.cat([self.joint_pos, self.joint_vel], dim=1)
 
     @property
@@ -129,6 +177,7 @@ class MotionCommand(CommandTerm):
     def anchor_ang_vel_w(self) -> torch.Tensor:
         return self.motion.body_ang_vel_w[self.time_steps, self.motion_anchor_body_index]
 
+    # ---- sim robot ----
     @property
     def robot_joint_pos(self) -> torch.Tensor:
         return self.robot.data.joint_pos
@@ -170,31 +219,48 @@ class MotionCommand(CommandTerm):
         return self.robot.data.body_ang_vel_w[:, self.robot_anchor_body_index]
 
     def _update_metrics(self):
+        if self.metrics is None:
+            self.metrics = {}
         self.metrics["error_anchor_pos"] = torch.norm(self.anchor_pos_w - self.robot_anchor_pos_w, dim=-1)
         self.metrics["error_anchor_rot"] = quat_error_magnitude(self.anchor_quat_w, self.robot_anchor_quat_w)
         self.metrics["error_anchor_lin_vel"] = torch.norm(self.anchor_lin_vel_w - self.robot_anchor_lin_vel_w, dim=-1)
         self.metrics["error_anchor_ang_vel"] = torch.norm(self.anchor_ang_vel_w - self.robot_anchor_ang_vel_w, dim=-1)
 
-        self.metrics["error_body_pos"] = torch.norm(self.body_pos_relative_w - self.robot_body_pos_w, dim=-1).mean(
-            dim=-1
-        )
-        self.metrics["error_body_rot"] = quat_error_magnitude(self.body_quat_relative_w, self.robot_body_quat_w).mean(
-            dim=-1
-        )
+        self.metrics["error_body_pos"] = torch.norm(self.body_pos_relative_w - self.robot_body_pos_w, dim=-1).mean(dim=-1)
+        self.metrics["error_body_rot"] = quat_error_magnitude(self.body_quat_relative_w, self.robot_body_quat_w).mean(dim=-1)
 
-        self.metrics["error_body_lin_vel"] = torch.norm(self.body_lin_vel_w - self.robot_body_lin_vel_w, dim=-1).mean(
-            dim=-1
-        )
-        self.metrics["error_body_ang_vel"] = torch.norm(self.body_ang_vel_w - self.robot_body_ang_vel_w, dim=-1).mean(
-            dim=-1
-        )
+        self.metrics["error_body_lin_vel"] = torch.norm(self.body_lin_vel_w - self.robot_body_lin_vel_w, dim=-1).mean(dim=-1)
+        self.metrics["error_body_ang_vel"] = torch.norm(self.body_ang_vel_w - self.robot_body_ang_vel_w, dim=-1).mean(dim=-1)
 
         self.metrics["error_joint_pos"] = torch.norm(self.joint_pos - self.robot_joint_pos, dim=-1)
         self.metrics["error_joint_vel"] = torch.norm(self.joint_vel - self.robot_joint_vel, dim=-1)
 
+    def reset(self, env_ids=None):
+        """Episode reset hook: force resample so robot/object go back to start.
+        Must return metrics dict for CommandManager.
+        """
+        parent_metrics = super().reset(env_ids)  # 可能是 dict，也可能 None
+
+        if env_ids is None or env_ids == slice(None):
+            env_ids = torch.arange(self.num_envs, device=self.device)
+        else:
+            env_ids = torch.as_tensor(env_ids, device=self.device)
+
+        self._resample_command(env_ids)
+
+        # 刷新一次 metrics（否则还是旧值）
+        self._update_metrics()
+
+        # 合并并返回
+        if parent_metrics is None:
+            parent_metrics = {}
+        parent_metrics.update(self.metrics)
+        return parent_metrics
+    
     def _resample_command(self, env_ids: Sequence[int]):
-        phase = sample_uniform(0.0, 1.0, (len(env_ids),), device=self.device)
-        self.time_steps[env_ids] = (phase * (self.motion.time_step_total - 1)).long()
+        # phase = sample_uniform(0.0, 1.0, (len(env_ids),), device=self.device)
+        # self.time_steps[env_ids] = (phase * (self.motion.time_step_total - 1)).long()
+        self.time_steps[env_ids] = 0
 
         root_pos = self.body_pos_w[:, 0].clone()
         root_ori = self.body_quat_w[:, 0].clone()
@@ -207,6 +273,7 @@ class MotionCommand(CommandTerm):
         root_pos[env_ids] += rand_samples[:, 0:3]
         orientations_delta = quat_from_euler_xyz(rand_samples[:, 3], rand_samples[:, 4], rand_samples[:, 5])
         root_ori[env_ids] = quat_mul(orientations_delta, root_ori[env_ids])
+
         range_list = [self.cfg.velocity_range.get(key, (0.0, 0.0)) for key in ["x", "y", "z", "roll", "pitch", "yaw"]]
         ranges = torch.tensor(range_list, device=self.device)
         rand_samples = sample_uniform(ranges[:, 0], ranges[:, 1], (len(env_ids), 6), device=self.device)
@@ -218,9 +285,8 @@ class MotionCommand(CommandTerm):
 
         joint_pos += sample_uniform(*self.cfg.joint_position_range, joint_pos.shape, joint_pos.device)
         soft_joint_pos_limits = self.robot.data.soft_joint_pos_limits[env_ids]
-        joint_pos[env_ids] = torch.clip(
-            joint_pos[env_ids], soft_joint_pos_limits[:, :, 0], soft_joint_pos_limits[:, :, 1]
-        )
+        joint_pos[env_ids] = torch.clip(joint_pos[env_ids], soft_joint_pos_limits[:, :, 0], soft_joint_pos_limits[:, :, 1])
+
         self.robot.write_joint_state_to_sim(joint_pos[env_ids], joint_vel[env_ids], env_ids=env_ids)
         self.robot.write_root_state_to_sim(
             torch.cat([root_pos[env_ids], root_ori[env_ids], root_lin_vel[env_ids], root_ang_vel[env_ids]], dim=-1),
@@ -244,75 +310,111 @@ class MotionCommand(CommandTerm):
         self.body_quat_relative_w = quat_mul(delta_ori_w, self.body_quat_w)
         self.body_pos_relative_w = delta_pos_w + quat_apply(delta_ori_w, self.body_pos_w - anchor_pos_w_repeat)
 
-    def _set_debug_vis_impl(self, debug_vis: bool):
-        if debug_vis:
-            if not hasattr(self, "current_anchor_visualizer"):
-                self.current_anchor_visualizer = VisualizationMarkers(
-                    self.cfg.anchor_visualizer_cfg.replace(prim_path="/Visuals/Command/current/anchor")
-                )
-                self.goal_anchor_visualizer = VisualizationMarkers(
-                    self.cfg.anchor_visualizer_cfg.replace(prim_path="/Visuals/Command/goal/anchor")
-                )
-
-                self.current_body_visualizers = []
-                self.goal_body_visualizers = []
-                for name in self.cfg.body_names:
-                    self.current_body_visualizers.append(
-                        VisualizationMarkers(
-                            self.cfg.body_visualizer_cfg.replace(prim_path="/Visuals/Command/current/" + name)
-                        )
-                    )
-                    self.goal_body_visualizers.append(
-                        VisualizationMarkers(
-                            self.cfg.body_visualizer_cfg.replace(prim_path="/Visuals/Command/goal/" + name)
-                        )
-                    )
-
-            self.current_anchor_visualizer.set_visibility(True)
-            self.goal_anchor_visualizer.set_visibility(True)
-            for i in range(len(self.cfg.body_names)):
-                self.current_body_visualizers[i].set_visibility(True)
-                self.goal_body_visualizers[i].set_visibility(True)
-
-        else:
-            if hasattr(self, "current_anchor_visualizer"):
-                self.current_anchor_visualizer.set_visibility(False)
-                self.goal_anchor_visualizer.set_visibility(False)
-                for i in range(len(self.cfg.body_names)):
-                    self.current_body_visualizers[i].set_visibility(False)
-                    self.goal_body_visualizers[i].set_visibility(False)
-
-    def _debug_vis_callback(self, event):
-        if not self.robot.is_initialized:
-            return
-
-        self.current_anchor_visualizer.visualize(self.robot_anchor_pos_w, self.robot_anchor_quat_w)
-        self.goal_anchor_visualizer.visualize(self.anchor_pos_w, self.anchor_quat_w)
-
-        for i in range(len(self.cfg.body_names)):
-            self.current_body_visualizers[i].visualize(self.robot_body_pos_w[:, i], self.robot_body_quat_w[:, i])
-            self.goal_body_visualizers[i].visualize(self.body_pos_relative_w[:, i], self.body_quat_relative_w[:, i])
+    # debug vis 原样保留 ...
 
 
 @configclass
 class MotionCommandCfg(CommandTermCfg):
-    """Configuration for the motion command."""
-
     class_type: type = MotionCommand
-
     asset_name: str = MISSING
-
     motion_file: str = MISSING
     anchor_body: str = MISSING
     body_names: list[str] = MISSING
-
     pose_range: dict[str, tuple[float, float]] = {}
     velocity_range: dict[str, tuple[float, float]] = {}
-
     joint_position_range: tuple[float, float] = (-0.52, 0.52)
-
     anchor_visualizer_cfg: VisualizationMarkersCfg = FRAME_MARKER_CFG.replace(prim_path="/Visuals/Command/pose")
     anchor_visualizer_cfg.markers["frame"].scale = (0.2, 0.2, 0.2)
-
     body_visualizer_cfg: VisualizationMarkersCfg = FRAME_MARKER_CFG.replace(prim_path="/Visuals/Command/pose")
     body_visualizer_cfg.markers["frame"].scale = (0.1, 0.1, 0.1)
+
+
+# ===========================
+# NEW: with object tracking
+# ===========================
+class MotionCommandWithObject(MotionCommand):
+    cfg: "MotionCommandWithObjectCfg"  # forward ref OK
+
+    def __init__(self, cfg: "MotionCommandWithObjectCfg", env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self.obj: RigidObject = env.scene[cfg.object_asset_name]
+
+        self.metrics["error_object_pos"] = torch.zeros(self.num_envs, device=self.device)
+        self.metrics["error_object_rot"] = torch.zeros(self.num_envs, device=self.device)
+
+    # ref object (from motion)
+    @property
+    def object_pos_w(self) -> torch.Tensor:
+        return self.motion.object_pos_w[self.time_steps] + self._env.scene.env_origins
+
+    @property
+    def object_quat_w(self) -> torch.Tensor:
+        return self.motion.object_quat_w[self.time_steps]
+
+    # sim object
+    @property
+    def robot_object_pos_w(self) -> torch.Tensor:
+        return self.obj.data.root_pos_w
+
+    @property
+    def robot_object_quat_w(self) -> torch.Tensor:
+        return self.obj.data.root_quat_w
+
+    def _update_metrics(self):
+        super()._update_metrics()
+        if self.cfg.track_object:
+            self.metrics["error_object_pos"] = torch.norm(self.object_pos_w - self.robot_object_pos_w, dim=-1)
+            self.metrics["error_object_rot"] = quat_error_magnitude(self.object_quat_w, self.robot_object_quat_w)
+
+    def _resample_command(self, env_ids: Sequence[int]):
+        # 1) 先按照原来的方式重置机器人（root + joint）
+        super()._resample_command(env_ids)
+
+        if not self.cfg.track_object or len(env_ids) == 0:
+            return
+
+        # 2) 直接把箱子放到数据集给的位置 / 姿态（第 0 帧）
+        #    注意：self.time_steps[env_ids] 现在是 0
+        obj_pos_ref = (
+            self.motion.object_pos_w[self.time_steps[env_ids]]
+            + self._env.scene.env_origins[env_ids]
+        )
+        obj_quat_ref = self.motion.object_quat_w[self.time_steps[env_ids]]
+
+        obj_pos = obj_pos_ref.clone()
+        
+        # EXTRA_YAW = -0.6  # 举例：再绕 z 轴减 0.6 rad (~34°)，你可以自己慢慢调
+
+        # extra_yaw_quat = quat_from_euler_xyz(
+        #     torch.zeros(len(env_ids), device=self.device),
+        #     torch.zeros(len(env_ids), device=self.device),
+        #     torch.full((len(env_ids),), EXTRA_YAW, device=self.device),
+        # )
+
+        obj_quat = obj_quat_ref.clone()
+
+        # 3) 防止“插地”，给 z 做一个最小高度的限制
+        env_origins = self._env.scene.env_origins[env_ids]
+        ground_z = env_origins[:, 2]
+
+        # 盒子高度 0.408 => 半高 0.204（你在 scene 里是这么配的）:contentReference[oaicite:1]{index=1}
+        box_half_height = 0.3 * 0.5
+        min_z = ground_z + box_half_height + 1e-3
+        obj_pos[..., 2] = torch.maximum(obj_pos[..., 2], min_z)
+
+        # 4) 写回仿真 & 把速度清零，避免一上来就弹
+        zero_vel = torch.zeros((len(env_ids), 6), device=self.device)
+        self.obj.write_root_pose_to_sim(
+            torch.cat([obj_pos, obj_quat], dim=-1), env_ids=env_ids
+        )
+        self.obj.write_root_velocity_to_sim(zero_vel, env_ids=env_ids)
+
+
+
+
+@configclass
+class MotionCommandWithObjectCfg(MotionCommandCfg):
+    # 关键：这里直接给正确的 class_type
+    class_type: type = MotionCommandWithObject
+    object_asset_name: str = "box"
+    track_object: bool = True

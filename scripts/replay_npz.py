@@ -31,7 +31,7 @@ simulation_app = app_launcher.app
 """Rest everything follows."""
 
 import isaaclab.sim as sim_utils
-from isaaclab.assets import Articulation, ArticulationCfg, AssetBaseCfg
+from isaaclab.assets import Articulation, ArticulationCfg, AssetBaseCfg, RigidObjectCfg
 from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
 from isaaclab.sim import SimulationContext
 from isaaclab.utils import configclass
@@ -60,11 +60,48 @@ class ReplayMotionsSceneCfg(InteractiveSceneCfg):
 
     # articulation
     robot: ArticulationCfg = G1_CYLINDER_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    
+    # === 新增：box 资产 ===
+    box: RigidObjectCfg = RigidObjectCfg(
+        prim_path="{ENV_REGEX_NS}/Box",
+        spawn=sim_utils.CuboidCfg(
+            size=(0.3, 0.3, 0.3),
+            rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                kinematic_enabled=False,
+                disable_gravity=False,
+                max_depenetration_velocity=0.2,
+            ),
+            mass_props=sim_utils.MassPropertiesCfg(mass=0.1),
+            physics_material=sim_utils.RigidBodyMaterialCfg(
+                static_friction=1.3,
+                dynamic_friction=1.15,
+                restitution=0.0,
+                friction_combine_mode="multiply",
+                restitution_combine_mode="min",
+            ),
+            collision_props=sim_utils.CollisionPropertiesCfg(
+                contact_offset=0.005,
+                rest_offset=0.0,
+                collision_enabled=True,
+            ),
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=(0.7, 0.8, 0.9),
+                opacity=0.7,
+            ),
+        ),
+        init_state=RigidObjectCfg.InitialStateCfg(
+            pos=(0.8, 0.0, 0.408 * 0.5),
+            rot=(1.0, 0.0, 0.0, 0.0),
+            lin_vel=(0.0, 0.0, 0.0),
+            ang_vel=(0.0, 0.0, 0.0),
+        ),
+    )
 
 
 def run_simulator(sim: sim_utils.SimulationContext, scene: InteractiveScene):
     # Extract scene entities
     robot: Articulation = scene["robot"]
+    box = scene["box"]
     # Define simulation stepping
     sim_dt = sim.get_physics_dt()
 
@@ -106,6 +143,29 @@ def run_simulator(sim: sim_utils.SimulationContext, scene: InteractiveScene):
 
         robot.write_root_state_to_sim(root_states)
         robot.write_joint_state_to_sim(motion.joint_pos[time_steps], motion.joint_vel[time_steps])
+        
+        # ====== 新增：箱子 root_state ======
+        box_states = box.data.default_root_state.clone()
+
+        # 假设 motion.object_pos_w 形状是 [T, 3]
+        # env_origins 是 [num_envs, 3]，和机器人那边一样加上去
+        box_states[:, :3] = motion.object_pos_w[time_steps] + scene.env_origins
+
+        # 姿态
+        box_states[:, 3:7] = motion.object_quat_w[time_steps]
+
+        # 如果 npz 里有速度，就也写进去；如果没有，可以先全 0
+        if hasattr(motion, "object_lin_vel_w"):
+            box_states[:, 7:10] = motion.object_lin_vel_w[time_steps]
+        else:
+            box_states[:, 7:10] = 0.0
+
+        if hasattr(motion, "object_ang_vel_w"):
+            box_states[:, 10:] = motion.object_ang_vel_w[time_steps]
+        else:
+            box_states[:, 10:] = 0.0
+
+        box.write_root_state_to_sim(box_states)
         scene.write_data_to_sim()
         sim.render()  # We don't want physic (sim.step())
         scene.update(sim_dt)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 from typing import TYPE_CHECKING, Literal
+from isaaclab.assets import RigidObject
 
 import isaaclab.utils.math as math_utils
 from isaaclab.assets import Articulation
@@ -91,3 +92,15 @@ def randomize_rigid_body_com(
 
     # Set the new coms
     asset.root_physx_view.set_coms(coms, env_ids)
+
+
+def reset_box_from_command(env, env_ids, asset_cfg: SceneEntityCfg, command_name: str = "motion"):
+    cmd = env.command_manager.get_term(command_name)
+    obj: RigidObject = env.scene[asset_cfg.name]
+
+    pos = cmd.object_pos_w[env_ids]
+    quat = cmd.object_quat_w[env_ids]
+    obj.write_root_pose_to_sim(torch.cat([pos, quat], dim=-1), env_ids=env_ids)
+
+    zero_vel = torch.zeros((len(env_ids), 6), device=pos.device)
+    obj.write_root_velocity_to_sim(zero_vel, env_ids=env_ids)

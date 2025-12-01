@@ -14,6 +14,7 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.terrains import TerrainImporterCfg
+from isaaclab.assets import RigidObjectCfg   # 顶部 import 加这个
 
 ##
 # Pre-defined configs
@@ -71,6 +72,51 @@ class MySceneCfg(InteractiveSceneCfg):
     contact_forces = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True, force_threshold=10.0, debug_vis=True
     )
+    
+    # ---- NEW: largebox primitive rigid body ----
+    box = RigidObjectCfg(
+    prim_path="{ENV_REGEX_NS}/Box",
+    spawn=sim_utils.CuboidCfg(
+        size=(0.3, 0.3, 0.3),
+
+        # ✅ 你的版本：rigid_props 不要写 mass
+        rigid_props=sim_utils.RigidBodyPropertiesCfg(
+            kinematic_enabled=False,
+            disable_gravity=False,
+            # 🔴 关键点1：提高最大解穿透速度
+            # 你的代码里是 0.2，太小了，导致物理引擎“懒得”把手推出来
+            max_depenetration_velocity=5.0,
+        ),
+
+        # ✅ 质量在 mass_props 里
+        mass_props=sim_utils.MassPropertiesCfg(mass=1.0),
+
+        physics_material=sim_utils.RigidBodyMaterialCfg(
+            static_friction=1.3,
+            dynamic_friction=1.15,
+            restitution=0.0,
+            friction_combine_mode="multiply",
+            restitution_combine_mode="min",
+        ),
+        collision_props=sim_utils.CollisionPropertiesCfg(
+            # 🔴 关键点2：调整接触偏移量
+            # contact_offset 越大，物理引擎越早开始计算碰撞力
+            contact_offset=0.2,
+            rest_offset=0.0,
+            collision_enabled=True,
+        ),
+        visual_material=sim_utils.PreviewSurfaceCfg(
+            diffuse_color=(0.7, 0.8, 0.9),
+            opacity=0.7,
+        ),
+    ),
+    init_state=RigidObjectCfg.InitialStateCfg(
+        pos=(0.8, 0.0, 0.3 * 0.5),
+        rot=(1.0, 0.0, 0.0, 0.0),
+        lin_vel=(0, 0, 0),
+        ang_vel=(0, 0, 0),
+    ),
+)
 
 
 ##
@@ -82,21 +128,25 @@ class MySceneCfg(InteractiveSceneCfg):
 class CommandsCfg:
     """Command specifications for the MDP."""
 
-    motion = mdp.MotionCommandCfg(
-        asset_name="robot",
-        resampling_time_range=(1.0e9, 1.0e9),
-        debug_vis=True,
-        pose_range={
-            "x": (-0.05, 0.05),
-            "y": (-0.05, 0.05),
-            "z": (-0.01, 0.01),
-            "roll": (-0.1, 0.1),
-            "pitch": (-0.1, 0.1),
-            "yaw": (-0.2, 0.2),
-        },
-        velocity_range=VELOCITY_RANGE,
-        joint_position_range=(-0.1, 0.1),
-    )
+    motion = mdp.MotionCommandWithObjectCfg(
+    asset_name="robot",
+    object_asset_name="box",
+    track_object=True,
+
+    resampling_time_range=(3.0, 3.0),
+    debug_vis=True,
+
+    pose_range={
+        "x": (-0.02, 0.02),
+        "y": (-0.02, 0.02),
+        "z": (-0.00, 0.00),   # 推箱子先别随机 z，防悬空
+        "roll": (-0.0, 0.0),
+        "pitch": (-0.0, 0.0),
+        "yaw": (-0.05, 0.05),
+    },
+    velocity_range=VELOCITY_RANGE,
+    joint_position_range=(-0.02, 0.02),
+)
 
 
 @configclass
@@ -117,7 +167,7 @@ class ObservationsCfg:
         # observation terms (order preserved)
         command = ObsTerm(func=mdp.generated_commands, params={"command_name": "motion"})
         motion_anchor_pos_b = ObsTerm(
-            func=mdp.motion_anchor_pos_b, params={"command_name": "motion"}, noise=Unoise(n_min=-0.25, n_max=0.25)
+            func=mdp.motion_anchor_pos_b, params={"command_name": "motion"}, noise=Unoise(n_min=-0.2, n_max=0.2)
         )
         motion_anchor_ori_b = ObsTerm(
             func=mdp.motion_anchor_ori_b, params={"command_name": "motion"}, noise=Unoise(n_min=-0.05, n_max=0.05)
@@ -127,6 +177,27 @@ class ObservationsCfg:
         joint_pos = ObsTerm(func=mdp.joint_pos_rel, noise=Unoise(n_min=-0.01, n_max=0.01))
         joint_vel = ObsTerm(func=mdp.joint_vel_rel, noise=Unoise(n_min=-0.5, n_max=0.5))
         actions = ObsTerm(func=mdp.last_action)
+        object_pos_b = ObsTerm(func=mdp.object_pos_b, params={"command_name": "motion"},
+                            noise=Unoise(n_min=-0.02, n_max=0.02))
+        # ✅ 左右手相对箱子的位置（模仿 DreamControl 里的 rel_pose_object + hand_pose）
+        left_hand_rel_object = ObsTerm(
+            func=mdp.hand_pos_rel_object_b,
+            params={"command_name": "motion", "hand_body_name": "left_wrist_yaw_link"},
+            noise=Unoise(n_min=-0.02, n_max=0.02),
+        )
+        right_hand_rel_object = ObsTerm(
+            func=mdp.hand_pos_rel_object_b,
+            params={"command_name": "motion", "hand_body_name": "right_wrist_yaw_link"},
+            noise=Unoise(n_min=-0.02, n_max=0.02),
+        )
+        object_ori_b = ObsTerm(func=mdp.object_ori_b, params={"command_name": "motion"},
+                            noise=Unoise(n_min=-0.02, n_max=0.02))
+        object_lin_vel_b = ObsTerm(func=mdp.object_lin_vel_b, params={"command_name": "motion"},
+                            noise=Unoise(n_min=-0.05, n_max=0.05))
+        object_ang_vel_b = ObsTerm(func=mdp.object_ang_vel_b, params={"command_name": "motion"},
+                            noise=Unoise(n_min=-0.1, n_max=0.1))
+        
+        
 
         def __post_init__(self):
             self.enable_corruption = True
@@ -144,6 +215,7 @@ class ObservationsCfg:
         joint_pos = ObsTerm(func=mdp.joint_pos_rel)
         joint_vel = ObsTerm(func=mdp.joint_vel_rel)
         actions = ObsTerm(func=mdp.last_action)
+        object_pos_b = ObsTerm(func=mdp.object_pos_b, params={"command_name": "motion"})
 
     # observation groups
     policy: PolicyCfg = PolicyCfg()
@@ -160,10 +232,10 @@ class EventCfg:
         mode="startup",
         params={
             "asset_cfg": SceneEntityCfg("robot", body_names=".*"),
-            "static_friction_range": (0.3, 1.6),
-            "dynamic_friction_range": (0.3, 1.2),
-            "restitution_range": (0.0, 0.5),
-            "num_buckets": 64,
+            "static_friction_range": (0.8, 1.3),
+            "dynamic_friction_range": (0.6, 1.0),
+            "restitution_range": (0.0, 0.2),
+            "num_buckets": 16,
         },
     )
 
@@ -193,6 +265,15 @@ class EventCfg:
         interval_range_s=(1.0, 3.0),
         params={"velocity_range": VELOCITY_RANGE},
     )
+    
+    # reset_box = EventTerm(
+    #     func=mdp.reset_box_from_command,
+    #     mode="reset",
+    #     params={
+    #         "asset_cfg": SceneEntityCfg("box"),
+    #         "command_name": "motion",
+    #     },
+    # )
 
 
 @configclass
@@ -237,7 +318,7 @@ class RewardsCfg:
     )
     undesired_contacts = RewTerm(
         func=mdp.undesired_contacts,
-        weight=-0.1,
+        weight=-0.3,
         params={
             "sensor_cfg": SceneEntityCfg(
                 "contact_forces",
@@ -248,6 +329,48 @@ class RewardsCfg:
             "threshold": 1.0,
         },
     )
+    motion_object_pos = RewTerm(
+        func=mdp.motion_object_position_error_exp,
+        weight=1.0,
+        params={"command_name": "motion", "std": 0.25},
+    )
+    motion_object_ori = RewTerm(
+        func=mdp.motion_object_orientation_error_exp,
+        weight=1.0,
+        params={"command_name": "motion", "std": 0.5},
+    )
+# ✅ 左手–箱子相对位置模仿
+    motion_hand_box_left = RewTerm(
+        func=mdp.motion_hand_object_relative_position_error_exp,
+        weight=1.0,
+        params={
+            "command_name": "motion",
+            "std": 0.12,  # 约 10~15cm 的容忍度，可之后微调
+            "body_names": ["left_wrist_yaw_link"],
+        },
+    )
+
+    # ✅ 右手–箱子相对位置模仿
+    motion_hand_box_right = RewTerm(
+        func=mdp.motion_hand_object_relative_position_error_exp,
+        weight=1.0,
+        params={
+            "command_name": "motion",
+            "std": 0.12,
+            "body_names": ["right_wrist_yaw_link"],
+        },
+    )
+    
+    object_height = RewTerm(
+        func=mdp.object_height_above_threshold,
+        weight=1.0,
+        params={
+            "asset_cfg": SceneEntityCfg("box"),
+            "height_thres": 0.7,   # 具体数值看你 demo 里箱子被举多高
+            "fall_thres": 0.5,     # 低于这个就算基本落下
+        },
+    )
+
 
 
 @configclass
@@ -274,6 +397,16 @@ class TerminationsCfg:
                 "left_wrist_yaw_link",
                 "right_wrist_yaw_link",
             ],
+        },
+    )
+    
+    object_drop = DoneTerm(
+        func=mdp.object_drop_relative_to_ref,
+        params={
+            "asset_cfg": SceneEntityCfg("box"),
+            "command_name": "motion",
+            "raised_thres": 0.4,
+            "drop_margin": 0.2,
         },
     )
 
@@ -317,6 +450,6 @@ class TrackingEnvCfg(ManagerBasedRLEnvCfg):
         self.sim.physics_material = self.scene.terrain.physics_material
         self.sim.physx.gpu_max_rigid_patch_count = 10 * 2**15
         # viewer settings
-        self.viewer.eye = (1.5, 1.5, 1.5)
-        self.viewer.origin_type = "asset_root"
-        self.viewer.asset_name = "robot"
+        # self.viewer.eye = (1.5, 1.5, 1.5)
+        # self.viewer.origin_type = "asset_root"
+        # self.viewer.asset_name = "robot"

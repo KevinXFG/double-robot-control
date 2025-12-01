@@ -162,7 +162,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     )
     attach_onnx_metadata(env.unwrapped, args_cli.wandb_path if args_cli.wandb_path else "none", export_model_dir)
     # reset environment
-    obs, _ = env.get_observations()
+    #obs, _ = env.get_observations()
+    obs, _ = env.reset()
     timestep = 0
     # simulate environment
     while simulation_app.is_running():
@@ -171,7 +172,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             # agent stepping
             actions = policy(obs)
             # env stepping
-            obs, _, _, _ = env.step(actions)
+            #obs, _, _, _ = env.step(actions)
+            step_out = env.step(actions)
+            # Gymnasium/VecEnv 可能是 4 或 5 返回，做个兼容
+            if len(step_out) == 4:
+                obs, rew, dones, infos = step_out
+            else:
+                obs, rew, terminated, truncated, infos = step_out
+                dones = terminated | truncated
+
+            # 当任意环境 done，就 reset（play 阶段直接 reset 全部最省事）
+            if torch.any(dones) if torch.is_tensor(dones) else dones.any():
+                obs, _ = env.reset()
         if args_cli.video:
             timestep += 1
             # Exit the play loop after recording one video
