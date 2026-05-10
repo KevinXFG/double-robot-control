@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from isaaclab.assets import Articulation
 from isaaclab.utils.math import matrix_from_quat, subtract_frame_transforms
+import isaaclab.utils.math as math_utils
 
 from whole_body_tracking.tasks.tracking.mdp.commands import MotionCommand
 from whole_body_tracking.tasks.tracking.mdp.commands import MotionCommandWithObject
@@ -12,6 +13,26 @@ from isaaclab.utils.math import quat_rotate_inverse
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
+
+
+def _default_hand_point_offset_local(body_name: str) -> tuple[float, float, float]:
+    """Approximate palm-center offsets for wrist links."""
+    name = body_name.lower()
+    if "left" in name and "wrist" in name:
+        return (0.04, 0.05, 0.0)
+    if "right" in name and "wrist" in name:
+        return (0.04, -0.05, 0.0)
+    return (0.04, 0.0, 0.0)
+
+
+def _apply_point_offset_world(
+    pos_w: torch.Tensor,
+    quat_w: torch.Tensor,
+    offset_local: tuple[float, float, float],
+) -> torch.Tensor:
+    off = torch.tensor(offset_local, device=pos_w.device, dtype=pos_w.dtype)
+    off_w = math_utils.quat_apply(quat_w, off.view(1, 3).expand(pos_w.shape[0], 3))
+    return pos_w + off_w
 
 
 def robot_anchor_ori_w(env: ManagerBasedEnv, command_name: str) -> torch.Tensor:
@@ -123,8 +144,13 @@ def object_ang_vel_b(env, command_name: str):
     return w_b.view(env.num_envs, -1)
 
 
-def hand_pos_rel_object_b(env: ManagerBasedEnv, command_name: str, hand_body_name: str) -> torch.Tensor:
-    """手在物体坐标系下的位置（用于双手夹箱子的观测）"""
+def hand_pos_rel_object_b(
+    env: ManagerBasedEnv,
+    command_name: str,
+    hand_body_name: str,
+    palm_offset_local: tuple[float, float, float] | None = None,
+) -> torch.Tensor:
+    """Palm-point observation: approximate palm position in the object frame."""
     cmd: MotionCommandWithObject = env.command_manager.get_term(command_name)
     robot: Articulation = env.scene["robot"]
 
@@ -132,11 +158,14 @@ def hand_pos_rel_object_b(env: ManagerBasedEnv, command_name: str, hand_body_nam
     hand_pos = robot.data.body_pos_w[:, hand_idx]
     hand_quat = robot.data.body_quat_w[:, hand_idx]
 
-    # 用箱子作为参考坐标系，计算手在箱子坐标系中的位置
+    if palm_offset_local is None:
+        palm_offset_local = _default_hand_point_offset_local(hand_body_name)
+    palm_pos = _apply_point_offset_world(hand_pos, hand_quat, palm_offset_local)
+
     pos_rel, _ = subtract_frame_transforms(
         cmd.robot_object_pos_w,
         cmd.robot_object_quat_w,
-        hand_pos,
+        palm_pos,
         hand_quat,
     )
     return pos_rel.view(env.num_envs, -1)

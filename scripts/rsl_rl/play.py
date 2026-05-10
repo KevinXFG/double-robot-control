@@ -3,6 +3,9 @@
 """Launch Isaac Sim Simulator first."""
 
 import argparse
+import copy
+import os
+import pathlib
 import sys
 
 from isaaclab.app import AppLauncher
@@ -20,12 +23,15 @@ parser.add_argument(
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
 parser.add_argument("--motion_file", type=str, default=None, help="Path to local motion npz (overrides wandb_path)")
+parser.add_argument("--motion_file2", type=str, default=None, help="Path to local motion npz for robot2 (dual)")
 parser.add_argument("--model_path", type=str, default=None, help="Direct path to model checkpoint file (.pt)")
+
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
+
 # always enable cameras to record video
 if args_cli.video:
     args_cli.enable_cameras = True
@@ -40,8 +46,6 @@ simulation_app = app_launcher.app
 """Rest everything follows."""
 
 import gymnasium as gym
-import os
-import pathlib
 import torch
 
 from rsl_rl.runners import OnPolicyRunner
@@ -63,6 +67,88 @@ import whole_body_tracking.tasks  # noqa: F401
 from whole_body_tracking.utils.exporter import attach_onnx_metadata, export_motion_policy_as_onnx
 
 
+def _upgrade_legacy_rsl_rl_cfg(train_cfg: dict) -> dict:
+    """Convert old-style policy cfg to new actor/critic cfg for newer rsl_rl."""
+    cfg = copy.deepcopy(train_cfg)
+
+    cfg.setdefault("algorithm", {})
+    if isinstance(cfg["algorithm"], dict):
+        cfg["algorithm"].setdefault("class_name", "PPO")
+
+    # already new-style
+    if "actor" in cfg and "critic" in cfg:
+        if isinstance(cfg["actor"], dict):
+            cfg["actor"].setdefault("class_name", "MLPModel")
+            cfg["actor"].setdefault("obs_normalization", False)
+            cfg["actor"].setdefault(
+                "distribution_cfg",
+                {
+                    "class_name": "GaussianDistribution",
+                    "init_std": 1.0,
+                    "std_type": "scalar",
+                },
+            )
+        if isinstance(cfg["critic"], dict):
+            cfg["critic"].setdefault("class_name", "MLPModel")
+            cfg["critic"].setdefault("obs_normalization", False)
+            cfg["critic"].setdefault("distribution_cfg", None)
+        return cfg
+
+    # old-style policy -> actor / critic
+    policy = cfg.get("policy", None)
+    if policy is None:
+        raise KeyError(
+            f"train_cfg has neither actor/critic nor policy. keys={list(cfg.keys())}"
+        )
+
+    if not isinstance(policy, dict):
+        raise TypeError(f"train_cfg['policy'] should be dict, got {type(policy)}")
+
+    activation = policy.get("activation", "elu")
+    actor_hidden_dims = policy.get("actor_hidden_dims", [512, 256, 128])
+    critic_hidden_dims = policy.get("critic_hidden_dims", [512, 256, 128])
+    init_std = policy.get("init_noise_std", 1.0)
+    noise_std_type = policy.get("noise_std_type", "scalar")
+
+    cfg["actor"] = {
+        "class_name": "MLPModel",
+        "hidden_dims": actor_hidden_dims,
+        "activation": activation,
+        "obs_normalization": policy.get("actor_obs_normalization", False),
+        "distribution_cfg": {
+            "class_name": "GaussianDistribution",
+            "init_std": init_std,
+            "std_type": noise_std_type,
+        },
+    }
+
+    cfg["critic"] = {
+        "class_name": "MLPModel",
+        "hidden_dims": critic_hidden_dims,
+        "activation": activation,
+        "obs_normalization": policy.get("critic_obs_normalization", False),
+        "distribution_cfg": None,
+    }
+
+    return cfg
+
+
+def _get_policy(alg):
+    if hasattr(alg, "get_policy"):
+        return alg.get_policy()
+    if hasattr(alg, "policy"):
+        return alg.policy
+    raise AttributeError(f"Cannot find policy in algorithm: {type(alg)}")
+
+
+def _get_obs_normalizer(runner):
+    if hasattr(runner, "obs_normalizer"):
+        return runner.obs_normalizer
+    if hasattr(runner, "observation_normalizer"):
+        return runner.observation_normalizer
+    return None
+
+
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Play with RSL-RL agent."""
@@ -82,9 +168,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         if "model" in args_cli.wandb_path:
             run_path = "/".join(args_cli.wandb_path.split("/")[:-1])
         wandb_run = api.run(run_path)
-        # loop over files in the run
+
         files = [file.name for file in wandb_run.files() if "model" in file.name]
-        # files are all model_xxx.pt find the largest filename
         if "model" in args_cli.wandb_path:
             file = args_cli.wandb_path.split("/")[-1]
         else:
@@ -106,11 +191,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         else:
             env_cfg.commands.motion.motion_file = str(pathlib.Path(art.download()) / "motion.npz")
     else:
-        # Allow local-only run: require --motion_file and a local checkpoint path via --load_run/--checkpoint
         if args_cli.motion_file is not None:
             env_cfg.commands.motion.motion_file = args_cli.motion_file
-        
-        # Use direct model path if provided, otherwise use the old logic
+
+        if hasattr(env_cfg, "commands") and hasattr(env_cfg.commands, "motion2"):
+            if args_cli.motion_file2 is not None:
+                env_cfg.commands.motion2.motion_file = args_cli.motion_file2
+
         if args_cli.model_path is not None:
             resume_path = args_cli.model_path
             print(f"[INFO]: Loading model checkpoint from direct path: {resume_path}")
@@ -124,7 +211,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     log_dir = os.path.dirname(resume_path)
 
-    # wrap for video recording
     if args_cli.video:
         video_kwargs = {
             "video_folder": os.path.join(log_dir, "videos", "play"),
@@ -132,70 +218,74 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             "video_length": args_cli.video_length,
             "disable_logger": True,
         }
-        print("[INFO] Recording videos during training.")
+        print("[INFO] Recording videos during play.")
         print_dict(video_kwargs, nesting=4)
         env = gym.wrappers.RecordVideo(env, **video_kwargs)
 
-    # convert to single-agent instance if required by the RL algorithm
     if isinstance(env.unwrapped, DirectMARLEnv):
         env = multi_agent_to_single_agent(env)
 
-    # wrap around environment for rsl-rl
     env = RslRlVecEnvWrapper(env)
 
-    # load previously trained model
-    ppo_runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
+    # fix cfg compatibility for newer rsl_rl
+    raw_train_cfg = agent_cfg.to_dict()
+    train_cfg = _upgrade_legacy_rsl_rl_cfg(raw_train_cfg)
+
+    ppo_runner = OnPolicyRunner(env, train_cfg, log_dir=None, device=agent_cfg.device)
     ppo_runner.load(resume_path)
 
-    # obtain the trained policy for inference
     policy = ppo_runner.get_inference_policy(device=env.unwrapped.device)
 
-    # export policy to onnx/jit
+    # export policy to onnx if possible
     export_model_dir = os.path.join(os.path.dirname(resume_path), "exported")
+    os.makedirs(export_model_dir, exist_ok=True)
 
-    export_motion_policy_as_onnx(
-        env.unwrapped,
-        ppo_runner.alg.policy,
-        normalizer=ppo_runner.obs_normalizer,
-        path=export_model_dir,
-        filename="policy.onnx",
-    )
-    attach_onnx_metadata(env.unwrapped, args_cli.wandb_path if args_cli.wandb_path else "none", export_model_dir)
-    # reset environment
-    #obs, _ = env.get_observations()
+    try:
+        export_motion_policy_as_onnx(
+            env.unwrapped,
+            _get_policy(ppo_runner.alg),
+            normalizer=_get_obs_normalizer(ppo_runner),
+            path=export_model_dir,
+            filename="policy.onnx",
+        )
+        onnx_path = os.path.join(export_model_dir, "policy.onnx")
+        if os.path.exists(onnx_path):
+            attach_onnx_metadata(
+                env.unwrapped,
+                args_cli.wandb_path if args_cli.wandb_path else "none",
+                path=export_model_dir,
+                filename="policy.onnx",
+            )
+        else:
+            print(f"[WARNING] Skip attach_onnx_metadata because ONNX file was not created: {onnx_path}")
+    except Exception as e:
+        print(f"[WARNING] ONNX export failed during play: {e}")
+
     obs, _ = env.reset()
     timestep = 0
-    # simulate environment
+
     while simulation_app.is_running():
-        # run everything in inference mode
         with torch.inference_mode():
-            # agent stepping
             actions = policy(obs)
-            # env stepping
-            #obs, _, _, _ = env.step(actions)
             step_out = env.step(actions)
-            # Gymnasium/VecEnv 可能是 4 或 5 返回，做个兼容
+
             if len(step_out) == 4:
                 obs, rew, dones, infos = step_out
             else:
                 obs, rew, terminated, truncated, infos = step_out
                 dones = terminated | truncated
 
-            # 当任意环境 done，就 reset（play 阶段直接 reset 全部最省事）
             if torch.any(dones) if torch.is_tensor(dones) else dones.any():
                 obs, _ = env.reset()
+
         if args_cli.video:
             timestep += 1
-            # Exit the play loop after recording one video
             if timestep == args_cli.video_length:
                 break
 
-    # close the simulator
     env.close()
 
 
 if __name__ == "__main__":
-    # run the main function
     main()
-    # close sim app
     simulation_app.close()

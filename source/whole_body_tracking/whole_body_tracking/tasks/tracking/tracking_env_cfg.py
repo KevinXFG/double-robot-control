@@ -53,21 +53,18 @@ class MySceneCfg(InteractiveSceneCfg):
             static_friction=1.0,
             dynamic_friction=1.0,
         ),
-        visual_material=sim_utils.MdlFileCfg(
-            mdl_path="{NVIDIA_NUCLEUS_DIR}/Materials/Base/Architecture/Shingles_01.mdl",
-            project_uvw=True,
-        ),
+        visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.84, 0.84, 0.84), opacity=1.0),
     )
     # robots
     robot: ArticulationCfg = MISSING
     # lights
     light = AssetBaseCfg(
         prim_path="/World/light",
-        spawn=sim_utils.DistantLightCfg(color=(0.75, 0.75, 0.75), intensity=3000.0),
+        spawn=sim_utils.DistantLightCfg(color=(1.0, 0.97, 0.92), intensity=2600.0)  # warm key light,
     )
     sky_light = AssetBaseCfg(
         prim_path="/World/skyLight",
-        spawn=sim_utils.DomeLightCfg(color=(0.13, 0.13, 0.13), intensity=1000.0),
+        spawn=sim_utils.DomeLightCfg(color=(0.90, 0.93, 1.00), intensity=450.0)  # soft ambient + nicer background,
     )
     contact_forces = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True, force_threshold=10.0, debug_vis=True
@@ -101,13 +98,13 @@ class MySceneCfg(InteractiveSceneCfg):
         collision_props=sim_utils.CollisionPropertiesCfg(
             # 🔴 关键点2：调整接触偏移量
             # contact_offset 越大，物理引擎越早开始计算碰撞力
-            contact_offset=0.2,
+            contact_offset=0.01,
             rest_offset=0.0,
             collision_enabled=True,
         ),
         visual_material=sim_utils.PreviewSurfaceCfg(
-            diffuse_color=(0.7, 0.8, 0.9),
-            opacity=0.7,
+            diffuse_color=(0.84, 0.78, 0.68),
+            opacity=1.0,
         ),
     ),
     init_state=RigidObjectCfg.InitialStateCfg(
@@ -116,7 +113,7 @@ class MySceneCfg(InteractiveSceneCfg):
         lin_vel=(0, 0, 0),
         ang_vel=(0, 0, 0),
     ),
-)
+    )
 
 
 ##
@@ -183,12 +180,12 @@ class ObservationsCfg:
         left_hand_rel_object = ObsTerm(
             func=mdp.hand_pos_rel_object_b,
             params={"command_name": "motion", "hand_body_name": "left_wrist_yaw_link"},
-            noise=Unoise(n_min=-0.02, n_max=0.02),
+            noise=Unoise(n_min=-0.005, n_max=0.005),
         )
         right_hand_rel_object = ObsTerm(
             func=mdp.hand_pos_rel_object_b,
             params={"command_name": "motion", "hand_body_name": "right_wrist_yaw_link"},
-            noise=Unoise(n_min=-0.02, n_max=0.02),
+            noise=Unoise(n_min=-0.005, n_max=0.005),
         )
         object_ori_b = ObsTerm(func=mdp.object_ori_b, params={"command_name": "motion"},
                             noise=Unoise(n_min=-0.02, n_max=0.02))
@@ -331,21 +328,21 @@ class RewardsCfg:
     )
     motion_object_pos = RewTerm(
         func=mdp.motion_object_position_error_exp,
-        weight=1.0,
+        weight=1.2,
         params={"command_name": "motion", "std": 0.25},
     )
     motion_object_ori = RewTerm(
         func=mdp.motion_object_orientation_error_exp,
-        weight=1.0,
+        weight=1.2,
         params={"command_name": "motion", "std": 0.5},
     )
 # ✅ 左手–箱子相对位置模仿
     motion_hand_box_left = RewTerm(
         func=mdp.motion_hand_object_relative_position_error_exp,
-        weight=1.0,
+        weight=3.0,
         params={
             "command_name": "motion",
-            "std": 0.12,  # 约 10~15cm 的容忍度，可之后微调
+            "std": 0.10,  # 约 10~15cm 的容忍度，可之后微调
             "body_names": ["left_wrist_yaw_link"],
         },
     )
@@ -353,21 +350,21 @@ class RewardsCfg:
     # ✅ 右手–箱子相对位置模仿
     motion_hand_box_right = RewTerm(
         func=mdp.motion_hand_object_relative_position_error_exp,
-        weight=1.0,
+        weight=3.2,
         params={
             "command_name": "motion",
-            "std": 0.12,
+            "std": 0.10,
             "body_names": ["right_wrist_yaw_link"],
         },
     )
     
     object_height = RewTerm(
         func=mdp.object_height_above_threshold,
-        weight=1.0,
+        weight=1.2,
         params={
             "asset_cfg": SceneEntityCfg("box"),
-            "height_thres": 0.7,   # 具体数值看你 demo 里箱子被举多高
-            "fall_thres": 0.5,     # 低于这个就算基本落下
+            "height_thres": 0.84,   # 具体数值看你 demo 里箱子被举多高
+            "fall_thres": 0.18,     # 低于这个就算基本落下
         },
     )
 
@@ -394,21 +391,19 @@ class TerminationsCfg:
             "body_names": [
                 "left_ankle_roll_link",
                 "right_ankle_roll_link",
-                "left_wrist_yaw_link",
-                "right_wrist_yaw_link",
             ],
         },
     )
     
-    object_drop = DoneTerm(
-        func=mdp.object_drop_relative_to_ref,
-        params={
-            "asset_cfg": SceneEntityCfg("box"),
-            "command_name": "motion",
-            "raised_thres": 0.4,
-            "drop_margin": 0.2,
-        },
-    )
+    # object_drop = DoneTerm(
+    #     func=mdp.object_drop_relative_to_ref,
+    #     params={
+    #         "asset_cfg": SceneEntityCfg("box"),
+    #         "command_name": "motion",
+    #         "raised_thres": 0.4,
+    #         "drop_margin": 0.2,
+    #     },
+    # )
 
 
 @configclass
@@ -443,12 +438,25 @@ class TrackingEnvCfg(ManagerBasedRLEnvCfg):
         """Post initialization."""
         # general settings
         self.decimation = 4
-        self.episode_length_s = 10.0
+        self.episode_length_s = 20.0
         # simulation settings
         self.sim.dt = 0.005
         self.sim.render_interval = self.decimation
         self.sim.physics_material = self.scene.terrain.physics_material
         self.sim.physx.gpu_max_rigid_patch_count = 10 * 2**15
+        
+        self.viewer.origin_type = "asset_root"
+        self.viewer.asset_name = "box"
+        self.viewer.eye = (2.9, -2.4, 0.95)  # lower 3/4 view: include legs
+        # (optional; only if your IsaacLab version exposes these fields)
+        if hasattr(self.viewer, "env_index"):
+            self.viewer.env_index = 0
+        if hasattr(self.viewer, "lookat"):
+            self.viewer.lookat = (0.0, 0.0, 0.40)
+        elif hasattr(self.viewer, "target"):
+            self.viewer.target = (0.0, 0.0, 0.40)
+
+        
         # viewer settings
         # self.viewer.eye = (1.5, 1.5, 1.5)
         # self.viewer.origin_type = "asset_root"
